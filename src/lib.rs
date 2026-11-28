@@ -302,13 +302,16 @@ impl<T> WeakSender<T> {
 
     pub fn upgrade(&self) -> Option<Sender<T>> {
         let chan = self.chan.upgrade()?;
-        if chan.sender_rc.fetch_add(1, Ordering::Acquire) == 0 {
-            // All senders were dropped between the Weak upgrade and this increment.
-            chan.sender_rc.fetch_sub(1, Ordering::AcqRel);
-            None
-        } else {
-            Some(Sender { chan })
-        }
+        chan.sender_rc
+            .fetch_update(Ordering::Acquire, Ordering::Relaxed, |rc| {
+                if rc == 0 {
+                    None
+                } else {
+                    rc.checked_add(1)
+                }
+            })
+            .ok()?;
+        Some(Sender { chan })
     }
 }
 
@@ -591,5 +594,28 @@ mod tests {
         assert!(weak_tx.upgrade().is_some());
         drop(tx);
         assert!(weak_tx.upgrade().is_none());
+    }
+
+    #[test]
+    fn test_concurrent_weak_upgrade_after_drop() {
+        let (tx, _rx) = oneshot::<i32>();
+        let weak = tx.downgrade();
+        drop(tx);
+
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let weak = weak.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..50_000 {
+                    assert!(weak.upgrade().is_none());
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 }
